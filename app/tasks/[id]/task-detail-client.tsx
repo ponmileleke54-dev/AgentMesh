@@ -54,6 +54,8 @@ const STATUS_BADGE: Record<
   Task["status"],
   { label: string; variant: "info" | "stellar" | "gensyn" | "warning" | "success" | "danger" }
 > = {
+  queued: { label: "Queued", variant: "warning" },
+  running: { label: "Running", variant: "info" },
   submitted: { label: "Submitted", variant: "info" },
   discovering: { label: "Discovering agents", variant: "stellar" },
   coordinating: { label: "Agents coordinating", variant: "gensyn" },

@@ -78,6 +78,9 @@ export default function TasksPage() {
                   </div>
                   <div className="flex items-center gap-3 shrink-0">
                     <StatusBadge status={task.status} />
+                    {task.runState && task.runState !== task.status && (
+                      <Badge variant="outline" className="text-xs capitalize">{task.runState}</Badge>
+                    )}
                     <span className="text-xs text-foreground-dim">{relativeTime(task.createdAt)}</span>
                     <ArrowRight className="h-4 w-4 text-foreground-dim opacity-0 group-hover:opacity-100 transition-opacity" />
                   </div>
@@ -96,7 +99,7 @@ function StatusIcon({ status }: { status: Task["status"] }) {
     return <CheckCircle className="h-4 w-4 text-success shrink-0" />;
   if (status === "failed")
     return <XCircle className="h-4 w-4 text-danger shrink-0" />;
-  if (status === "submitted")
+  if (status === "queued" || status === "submitted")
     return <Clock className="h-4 w-4 text-foreground-dim shrink-0" />;
   return <Loader2 className="h-4 w-4 text-primary animate-spin shrink-0" />;
 }

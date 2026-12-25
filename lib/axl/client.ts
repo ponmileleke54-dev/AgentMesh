@@ -14,6 +14,8 @@ import type {
   TopologyResponse,
 } from "./types";
 
+export * from "./envelope";
+
 export class AXLClient {
   private baseUrl: string;
 

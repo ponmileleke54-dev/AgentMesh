@@ -12,6 +12,16 @@
  */
 import { createServer, IncomingMessage, ServerResponse } from "http";
 import type { CoordinationEvent } from "@/lib/types";
+import {
+  decodeRequestEnvelope,
+  ENVELOPE_MAX_BYTES,
+  type DecodedRequest,
+  type EnvelopeDecodeResult,
+} from "@/lib/axl/envelope";
+
+export * from "@/lib/axl/envelope";
+export * from "@/agents/shared/envelope";
+export * from "@/agents/shared/decoder";
 
 export type SkillHandler = (
   params: Record<string, unknown>,
@@ -77,48 +87,52 @@ export class AgentRunner {
       return;
     }
 
-    const body = await readBody(req);
-    let parsed: Record<string, unknown>;
+    let body: string;
+    try {
+      body = await readBody(req, ENVELOPE_MAX_BYTES);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "request_error";
+      const status = message === "request_too_large" ? 413 : 400;
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message },
+        })
+      );
+      return;
+    }
+
+    let parsed: unknown;
     try {
       parsed = JSON.parse(body);
     } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "invalid_json" }));
+      res.end(
+        JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "invalid_json" } })
+      );
       return;
     }
 
-    /* AXL wraps A2A in SendMessage format; extract the inner service request */
-    const innerText =
-      (parsed.params as Record<string, unknown> | undefined)
-        ?.message &&
-      (
-        (
-          (parsed.params as Record<string, unknown>).message as Record<
-            string,
-            unknown
-          >
-        ).parts as Array<{ text: string }> | undefined
-      )?.[0]?.text;
-
-    let skill: string;
-    let skillParams: Record<string, unknown>;
-
-    if (innerText) {
-      try {
-        const inner = JSON.parse(innerText as string) as {
-          service: string;
-          request: { method: string; params: Record<string, unknown> };
-        };
-        skill = inner.service ?? inner.request.method;
-        skillParams = inner.request.params ?? {};
-      } catch {
-        skill = (parsed.method as string) ?? "";
-        skillParams = (parsed.params as Record<string, unknown>) ?? {};
-      }
-    } else {
-      skill = (parsed.method as string) ?? "";
-      skillParams = (parsed.params as Record<string, unknown>) ?? {};
+    const decoded: EnvelopeDecodeResult = decodeRequestEnvelope(parsed);
+    if (!decoded.ok) {
+      const id = extractRequestId(parsed);
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          error: { code: decoded.code, message: decoded.error },
+        })
+      );
+      return;
     }
+
+    const envelope: DecodedRequest = decoded.value;
+    const skill = envelope.skill;
+    const skillParams = envelope.params;
+    const requestId = envelope.requestId;
 
     const fromPeerId =
       (req.headers["x-from-peer-id"] as string | undefined) ?? undefined;
@@ -130,7 +144,7 @@ export class AgentRunner {
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
-          id: parsed.id,
+          id: requestId,
           error: { code: -32601, message: `Unknown skill: ${skill}` },
         })
       );
@@ -145,7 +159,7 @@ export class AgentRunner {
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
-          id: parsed.id,
+          id: requestId,
           result,
         })
       );
@@ -156,7 +170,7 @@ export class AgentRunner {
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
-          id: parsed.id,
+          id: requestId,
           error: {
             code: -32603,
             message: err instanceof Error ? err.message : "Internal error",
@@ -167,11 +181,57 @@ export class AgentRunner {
   }
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
+function extractRequestId(parsed: unknown): string | number | null {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const outerId = obj.id;
+  if (outerId === null || typeof outerId === "string" || typeof outerId === "number") {
+    if (outerId !== undefined) return outerId as string | number | null;
+  }
+  // Try to recover an inner request id from a nested SendMessage payload.
+  const maybeParts = (obj.params as Record<string, unknown> | undefined)?.message;
+  const text = (maybeParts as { parts?: { text?: string }[] } | undefined)?.parts?.[0]?.text;
+  if (typeof text === "string") {
+    try {
+      const inner = JSON.parse(text);
+      const innerId = (inner as Record<string, unknown>)?.request;
+      const reqId = (innerId as Record<string, unknown> | undefined)?.id;
+      if (reqId === null || typeof reqId === "string" || typeof reqId === "number") {
+        return (reqId ?? null) as string | number | null;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+function readBody(req: IncomingMessage, limit: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
-    req.on("error", reject);
+    let size = 0;
+    let settled = false;
+    const finish = (err?: Error, value?: string) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(value ?? "");
+    };
+
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        req.pause();
+        finish(new Error("request_too_large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => finish(undefined, Buffer.concat(chunks).toString("utf-8")));
+    req.on("error", (err) => finish(err instanceof Error ? err : new Error("request_error")));
+    req.on("aborted", () => finish(new Error("request_aborted")));
+    req.on("close", () => {
+      if (!req.complete && !settled) finish(new Error("request_interrupted"));
+    });
   });
 }

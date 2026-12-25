@@ -38,6 +38,8 @@ export const TaskCategorySchema = z.enum([
 export type TaskCategory = z.infer<typeof TaskCategorySchema>;
 
 export const TaskStatusSchema = z.enum([
+  "queued",
+  "running",
   "submitted",
   "discovering",
   "coordinating",
@@ -56,6 +58,8 @@ export const TaskSchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
   participants: z.array(z.string()).default([]),
+  runState: z.enum(["queued", "running", "completed"]).optional(),
+  queuePosition: z.number().int().nonnegative().optional(),
   riskScore: z.number().min(0).max(10).optional(),
   riskDecision: z.enum(["approved", "rejected"]).optional(),
   executionTxHash: z.string().optional(),

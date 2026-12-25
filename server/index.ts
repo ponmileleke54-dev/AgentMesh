@@ -12,6 +12,7 @@ import type {
   TaskCreateInput,
 } from "@/lib/types";
 import { TaskCreateInputSchema } from "@/lib/types";
+import { TaskScheduler, SchedulerFullError } from "./scheduler";
 
 config({ path: ".env.local" });
 config();
@@ -34,6 +35,11 @@ type TaskRecord = {
 
 const store = new Map<string, TaskRecord>();
 const sseClients = new Map<string, Set<(data: string) => void>>();
+
+const scheduler = new TaskScheduler({
+  maxActive: Number(process.env.MAX_ACTIVE_TASKS ?? process.env.TASK_MAX_ACTIVE ?? 2),
+  maxWaiting: Number(process.env.MAX_WAITING_TASKS ?? process.env.TASK_MAX_WAITING ?? 2),
+});
 
 function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
   const full: CoordinationEvent = {
@@ -122,15 +128,25 @@ app.get("/health", (_req, res) =>
 
 app.get("/tasks", (_req, res) => {
   const tasks = [...store.values()]
-    .map((record) => record.task)
+    .map((record) => ({
+      ...record.task,
+      runState: record.task.runState ?? scheduler.getState(record.task.id),
+    }))
     .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-  res.json({ tasks });
+  res.json({ tasks, queue: { active: scheduler.active, waiting: scheduler.waiting } });
 });
 
 app.get("/tasks/:id", (req, res) => {
   const record = store.get(req.params.id);
   if (!record) return res.status(404).json({ error: "not_found" });
-  return res.json(record);
+  return res.json({
+    ...record,
+    task: {
+      ...record.task,
+      runState: record.task.runState ?? scheduler.getState(record.task.id),
+    },
+    queueState: scheduler.getState(req.params.id),
+  });
 });
 
 app.post("/tasks", (req, res) => {
@@ -158,6 +174,7 @@ app.post("/tasks", (req, res) => {
     updatedAt: now,
     participants: [],
   };
+  task.runState = "queued";
   store.set(id, {
     task,
     events: [
@@ -172,17 +189,49 @@ app.post("/tasks", (req, res) => {
     ],
     execution: null,
   });
-  res.status(201).json({ task });
-  runPipeline(id, task).catch((error) => {
-    console.error("[pipeline]", error);
-    emit({
-      taskId: id,
-      type: "execution.failed",
-      fromAgent: ORCHESTRATOR,
-      layer: "system",
-      payloadPreview: "Agent discovery or evaluation failed. Check the backend logs.",
+
+  try {
+    const admission = scheduler.tryAdmit(id, async () => {
+      const record = store.get(id);
+      if (record) record.task.runState = "running";
+      try {
+        await runPipeline(id, task);
+      } catch (error) {
+        console.error("[pipeline]", error);
+        emit({
+          taskId: id,
+          type: "execution.failed",
+          fromAgent: ORCHESTRATOR,
+          layer: "system",
+          payloadPreview: "Agent discovery or evaluation failed. Check the backend logs.",
+        });
+        throw error;
+      } finally {
+        const done = store.get(id);
+        if (done) done.task.runState = "completed";
+      }
     });
-  });
+    if (!admission.accepted) {
+      store.delete(id);
+      return res.status(429).json({
+        error: "queue_full",
+        message: "Task scheduler is at capacity. Retry shortly.",
+        retryable: true,
+      });
+    }
+    res.status(201).json({ task, queued: admission.queued, queuePosition: admission.position });
+  } catch (error) {
+    if (error instanceof SchedulerFullError) {
+      store.delete(id);
+      return res.status(429).json({
+        error: "queue_full",
+        message: "Task scheduler is at capacity. Retry shortly.",
+        retryable: true,
+      });
+    }
+    store.delete(id);
+    return res.status(500).json({ error: "scheduling_failed" });
+  }
 });
 
 app.get("/stream/:taskId", (req, res) => {
